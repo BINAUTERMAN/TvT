@@ -21,6 +21,8 @@ final class NetworkMediaSource extends MediaDataSource {
   private volatile InputStream input;
   private volatile boolean closed;
   private volatile long position, length = -1;
+  private volatile long failedBlock = -1;
+  private int rangeBytes;
   private volatile long networkBytes, cacheBytes, openCount;
   private final byte[] cache = new byte[AudioBlockCache.BLOCK_BYTES];
   private long cacheStart;
@@ -39,6 +41,10 @@ final class NetworkMediaSource extends MediaDataSource {
   boolean fullyCached() {
     AudioBlockCache local = disk;
     return local != null && local.complete();
+  }
+
+  boolean hasReadFailure() {
+    return failedBlock >= 0;
   }
 
   NetworkMediaSource(String address) throws IOException {
@@ -90,6 +96,7 @@ final class NetworkMediaSource extends MediaDataSource {
     int status = request.getResponseCode();
     if (status != 200 && status != 206) throw new IOException("音频服务返回 HTTP " + status);
     String range = request.getHeaderField("Content-Range");
+    rangeBytes = -1;
     if (status == 206) {
       java.util.regex.Matcher match =
           java.util.regex.Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+|\\*)")
@@ -98,6 +105,7 @@ final class NetworkMediaSource extends MediaDataSource {
       try {
         long first = Long.parseLong(match.group(1)), last = Long.parseLong(match.group(2));
         if (first != offset || last < first || last > end) throw new IOException("音频分段位置不符");
+        rangeBytes = (int) (last - first + 1);
         if (!match.group(3).equals("*")) {
           long total = Long.parseLong(match.group(3));
           if (total <= last || (length >= 0 && length != total))
@@ -156,7 +164,8 @@ final class NetworkMediaSource extends MediaDataSource {
     if (read == 0) {
       try {
         if (connection == null || position != block) openAt(block);
-        int wanted = length >= 0 ? (int) Math.min(cache.length, length - block) : cache.length;
+        int wanted = length >= 0 ? (int) Math.min(cache.length, length - block)
+            : rangeBytes >= 0 ? rangeBytes : cache.length;
         InputStream active = input;
         if (active == null) throw new IOException("音频已关闭");
         while (read < wanted) {
@@ -168,7 +177,11 @@ final class NetworkMediaSource extends MediaDataSource {
           position += received;
           networkBytes += received;
         }
-        if (length >= 0 && read < wanted) throw new IOException("音频分段不完整，请重试");
+        if ((length >= 0 || rangeBytes >= 0) && read < wanted)
+          throw new EOFException("音频分段不完整，请重试");
+      } catch (IOException failure) {
+        if (!closed) failedBlock = block;
+        throw failure;
       } finally {
         disconnect();
       }
@@ -188,6 +201,7 @@ final class NetworkMediaSource extends MediaDataSource {
     }
     cacheStart = block;
     cacheLength = read;
+    if (failedBlock == block) failedBlock = -1;
     int within = (int) (offset - block);
     if (within >= read) return -1;
     int copied = Math.min(count, read - within);

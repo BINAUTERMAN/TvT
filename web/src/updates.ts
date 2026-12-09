@@ -19,7 +19,7 @@ export const updates = reactive({
   skip: 0,
   configured: false,
   repository: '',
-  currentVersion: '5.10',
+  currentVersion: '5.11',
   checking: false,
   downloading: false,
   state: 'idle',

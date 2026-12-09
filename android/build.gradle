@@ -10,8 +10,8 @@ android {
         applicationId 'cn.ting.music'
         minSdk 26
         targetSdk 34
-        versionCode 100013
-        versionName '5.10'
+        versionCode 100014
+        versionName '5.11'
     }
     sourceSets {
         main {

@@ -5,8 +5,12 @@ import android.content.*;
 import android.media.*;
 import android.media.audiofx.BassBoost;
 import android.media.session.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.*;
+import java.io.IOException;
 import java.util.concurrent.*;
 import org.json.*;
 
@@ -61,6 +65,27 @@ public final class PlaybackService extends Service {
   private int seekActive;
   private int seekPrevious;
   private boolean loadAutoPlay;
+  private boolean loadExactQuality;
+  private boolean playRequested;
+  private boolean waitingForNetwork;
+  private boolean recoveryAttempted;
+  private ConnectivityManager connectivity;
+  private final ConnectivityManager.NetworkCallback connectivityChanged =
+      new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onCapabilitiesChanged(Network active, NetworkCapabilities capabilities) {
+          if (destroyed) return;
+          if (waitingForNetwork && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+              && internetReady()) retryCurrentTrack();
+          refreshBuffer();
+        }
+
+        @Override
+        public void onLost(Network active) {
+          recoveryAttempted = false;
+          refreshBuffer();
+        }
+      };
   private volatile long loadStartedAt, loadResolvedAt, loadSourceOpenedAt, loadPreparedAt, loadReadyAt;
   private int durationMs;
   private boolean loading;
@@ -143,7 +168,6 @@ public final class PlaybackService extends Service {
     playbackBuffer = new PlaybackBuffer(this, api);
     IntentFilter bufferPolicy = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
     bufferPolicy.addAction(android.net.ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED);
-    bufferPolicy.addAction(android.net.ConnectivityManager.CONNECTIVITY_ACTION);
     if (Build.VERSION.SDK_INT >= 33)
       registerReceiver(bufferPolicyChanged, bufferPolicy, Context.RECEIVER_NOT_EXPORTED);
     else registerReceiver(bufferPolicyChanged, bufferPolicy);
@@ -247,6 +271,8 @@ public final class PlaybackService extends Service {
     } catch (JSONException ignored) {
       queue = new JSONArray();
     }
+    connectivity = getSystemService(ConnectivityManager.class);
+    connectivity.registerDefaultNetworkCallback(connectivityChanged, handler);
   }
 
   public JSONObject snapshot() {
@@ -256,7 +282,7 @@ public final class PlaybackService extends Service {
           .put("queue", queue)
           .put("index", index)
           .put("playing", isPlaying())
-          .put("loading", loading);
+          .put("loading", loading || waitingForNetwork);
       state.put(
           "position",
           prepared && media != null
@@ -356,7 +382,7 @@ public final class PlaybackService extends Service {
         quality = selected;
         getSharedPreferences("playback", MODE_PRIVATE).edit().putString("quality", quality).apply();
         resumePosition = seekPending ? seekTarget : prepared ? playbackPosition() : resumePosition;
-        load(isPlaying() || loading, true, true);
+        load(isPlaying() || loading || waitingForNetwork, true, true);
         break;
       case "pause":
         pause();
@@ -375,7 +401,7 @@ public final class PlaybackService extends Service {
         load();
         break;
       case "toggle":
-        if (isPlaying() || loading) pause();
+        if (isPlaying() || loading || waitingForNetwork) pause();
         else toggleToPlay();
         break;
       case "next":
@@ -636,6 +662,13 @@ public final class PlaybackService extends Service {
   }
 
   private void load(boolean autoPlay, boolean preferCache, boolean exactQuality) {
+    recoveryAttempted = false;
+    openCurrentTrack(autoPlay, preferCache, exactQuality);
+  }
+
+  private void openCurrentTrack(boolean autoPlay, boolean preferCache, boolean exactQuality) {
+    waitingForNetwork = false;
+    playRequested = false;
     cancelInterruption();
     playbackBuffer.stop();
     JSONObject item = track();
@@ -663,6 +696,7 @@ public final class PlaybackService extends Service {
     releaseMedia();
     loading = true;
     loadAutoPlay = autoPlay;
+    loadExactQuality = exactQuality;
     loadStartedAt = SystemClock.elapsedRealtime();
     loadResolvedAt = loadSourceOpenedAt = loadPreparedAt = loadReadyAt = 0;
     error = "";
@@ -773,6 +807,11 @@ public final class PlaybackService extends Service {
                     media.setOnCompletionListener(
                         player -> {
                           if (!ownsPlayer(player, token)) return;
+                          // 部分解码器会用完成回调报告读流失败。
+                          if (source != null && source.hasReadFailure()) {
+                            recoverStream(null, "音频连接中断，请重试");
+                            return;
+                          }
                           if (fm.active) next(false);
                           else if (mode == 1) {
                             beginSeek(0, true, false);
@@ -783,7 +822,12 @@ public final class PlaybackService extends Service {
                     media.setOnErrorListener(
                         (player, what, extra) -> {
                           if (!ownsPlayer(player, token)) return true;
-                          fail("音频加载失败，请重试或切换歌曲");
+                          if (source != null && (source.hasReadFailure()
+                              || what == MediaPlayer.MEDIA_ERROR_IO
+                              || extra == MediaPlayer.MEDIA_ERROR_IO
+                              || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT))
+                            recoverStream(player, "音频连接中断，请重试");
+                          else fail("音频加载失败，请重试或切换歌曲");
                           return true;
                         });
                     media.prepareAsync();
@@ -794,23 +838,76 @@ public final class PlaybackService extends Service {
           } catch (Exception exception) {
             handler.post(
                 () -> {
-                  if (token == generation) fail(exception.getMessage());
+                  if (token != generation || destroyed) return;
+                  if (exception instanceof IOException) recoverStream(null, exception.getMessage());
+                  else fail(exception.getMessage());
                 });
           }
         });
   }
 
+  private boolean internetReady() {
+    NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+    return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+  }
+
+  private void recoverStream(MediaPlayer player, String message) {
+    boolean autoPlay = seekPending ? seekResume : loading ? loadAutoPlay : playRequested;
+    if (seekPending) resumePosition = seekTarget;
+    else if (prepared) {
+      // 错误被报告为完成时，播放器可能已将位置设为歌曲末尾。
+      long lastPosition = playbackClock.lastPosition();
+      if (player != null) {
+        try {
+          int position = player.getCurrentPosition();
+          if (position < durationMs) lastPosition = Math.max(lastPosition, position);
+        } catch (IllegalStateException ignored) {
+        }
+      }
+      if (lastPosition < durationMs) resumePosition = (int) lastPosition;
+      else if (resumePosition >= durationMs) resumePosition = 0;
+    }
+    if (autoPlay && !internetReady()) {
+      recoveryAttempted = false;
+      stopFailedStream();
+      waitingForNetwork = true;
+      checkpoint();
+      error = "网络已断开，连接恢复后继续播放";
+      showNotification();
+      emit();
+      error = "";
+    } else if (autoPlay && !recoveryAttempted) {
+      stopFailedStream();
+      checkpoint();
+      retryCurrentTrack();
+    } else {
+      fail(message);
+      checkpoint();
+    }
+  }
+
+  private void retryCurrentTrack() {
+    recoveryAttempted = true;
+    openCurrentTrack(true, true, loadExactQuality);
+  }
+
   private void fail(String message) {
-    fm.cancel();
-    playbackBuffer.stop();
-    cancelInterruption();
-    loading = false;
-    releaseMedia();
-    audio.abandonAudioFocusRequest(focus);
+    stopFailedStream();
     error = message == null ? "播放失败，请稍后重试" : message;
     showNotification();
     emit();
     error = "";
+  }
+
+  private void stopFailedStream() {
+    fm.cancel();
+    playbackBuffer.stop();
+    cancelInterruption();
+    loading = false;
+    waitingForNetwork = false;
+    playRequested = false;
+    releaseMedia();
+    audio.abandonAudioFocusRequest(focus);
   }
 
   private boolean ownsPlayer(MediaPlayer player, int token) {
@@ -845,6 +942,7 @@ public final class PlaybackService extends Service {
       media.setVolume(1, 1);
       fadeVolume(continuingFade ? currentEnvelope() : 0, 1);
       media.start();
+      playRequested = true;
       playbackClock.start(SystemClock.elapsedRealtime());
       new StarPrompt(this).started(playbackSession);
       checkpoint();
@@ -856,6 +954,8 @@ public final class PlaybackService extends Service {
   }
 
   private void pause() {
+    waitingForNetwork = false;
+    playRequested = false;
     fm.cancel();
     playbackBuffer.stop();
     cancelInterruption();
@@ -926,10 +1026,12 @@ public final class PlaybackService extends Service {
 
   private void finishReady(MediaPlayer player, boolean resume, boolean initial) {
     loading = false;
+    playRequested = false;
     if (resume && audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
       applyPlaybackSpeed(player);
       fadeVolume(0, 1);
       player.start();
+      playRequested = true;
       playbackClock.start(SystemClock.elapsedRealtime());
       new StarPrompt(this).started(playbackSession);
       applyBass();
@@ -949,6 +1051,7 @@ public final class PlaybackService extends Service {
   }
 
   private void next(boolean previous) {
+    waitingForNetwork = false;
     if (fm.disliking) fm.cancel();
     resumePosition = 0;
     if (queue.length() == 0) return;
@@ -1009,6 +1112,8 @@ public final class PlaybackService extends Service {
       if (prepared) fadeVolume(currentEnvelope(), .2f);
     } else if (change == AudioManager.AUDIOFOCUS_LOSS
         || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+      waitingForNetwork = false;
+      playRequested = false;
       fm.cancel();
       if (loading) {
         generation++;
@@ -1240,7 +1345,7 @@ public final class PlaybackService extends Service {
                     | PlaybackState.ACTION_SKIP_TO_PREVIOUS
                     | PlaybackState.ACTION_SEEK_TO)
             .setState(
-                loading
+                loading || waitingForNetwork
                     ? PlaybackState.STATE_BUFFERING
                     : isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
                 position,
@@ -1296,7 +1401,7 @@ public final class PlaybackService extends Service {
                     .setMediaSession(session.getSessionToken())
                     .setShowActionsInCompactView(0, 1, 2))
             .build();
-    if (isPlaying() || loading || resumeAfterFocus) {
+    if (isPlaying() || loading || waitingForNetwork || resumeAfterFocus) {
       startForeground(1, notification);
       foreground = true;
     } else {
@@ -1323,7 +1428,7 @@ public final class PlaybackService extends Service {
           .putString("queue", queue.toString())
           .putInt("position", position)
           .putInt("index", index)
-          .putBoolean("wasPlaying", seekPending ? seekResume : loading ? loadAutoPlay : isPlaying() || resumeAfterFocus)
+          .putBoolean("wasPlaying", seekPending ? seekResume : loading ? loadAutoPlay : isPlaying() || waitingForNetwork || resumeAfterFocus)
           .apply();
     }
   }
@@ -1529,6 +1634,7 @@ public final class PlaybackService extends Service {
     unregisterReceiver(noisy);
     unregisterReceiver(displayChanged);
     unregisterReceiver(bufferPolicyChanged);
+    connectivity.unregisterNetworkCallback(connectivityChanged);
     instance = null;
     super.onDestroy();
   }

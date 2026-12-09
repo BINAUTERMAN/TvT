@@ -34,6 +34,10 @@ final class PlaybackClock {
     running = false;
   }
 
+  long lastPosition() {
+    return reported;
+  }
+
   void speed(float value, long now) {
     anchor = reported;
     anchoredAt = now;

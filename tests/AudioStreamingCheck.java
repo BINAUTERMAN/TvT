@@ -24,6 +24,7 @@ public final class AudioStreamingCheck {
     AtomicLong transferred = new AtomicLong();
     AtomicInteger requests = new AtomicInteger();
     AtomicBoolean badRange = new AtomicBoolean();
+    AtomicBoolean dropRange = new AtomicBoolean();
     CountDownLatch bodyStarted = new CountDownLatch(1), releaseBody = new CountDownLatch(1);
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext(
@@ -39,11 +40,18 @@ public final class AudioStreamingCheck {
             String[] range = value.substring(6).split("-");
             int start = Integer.parseInt(range[0]),
                 end = Math.min(content.length - 1, Integer.parseInt(range[1]));
+            if (dropRange.get() && start == AudioBlockCache.BLOCK_BYTES) {
+              exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/*");
+              exchange.sendResponseHeaders(206, end - start + 1);
+              exchange.getResponseBody().write(content, start, 1024);
+              return;
+            }
             if (end - start + 1 > AudioBlockCache.BLOCK_BYTES) badRange.set(true);
             requests.incrementAndGet();
             exchange
                 .getResponseHeaders()
-                .set("Content-Range", "bytes " + start + "-" + end + "/" + content.length);
+                .set("Content-Range", "bytes " + start + "-" + end + "/"
+                    + (dropRange.get() ? "*" : content.length));
             exchange.sendResponseHeaders(206, end - start + 1);
             exchange.getResponseBody().write(content, start, end - start + 1);
             transferred.addAndGet(end - start + 1);
@@ -94,6 +102,27 @@ public final class AudioStreamingCheck {
           }
         };
     try {
+      byte[] block = new byte[7000];
+      dropRange.set(true);
+      try (NetworkMediaSource interrupted = new NetworkMediaSource("https://example.com/audio", null, http)) {
+        interrupted.readAt(0, block, 0, block.length);
+        check(interrupted.getSize() == -1, "response does not disclose total length");
+        try {
+          interrupted.readAt(AudioBlockCache.BLOCK_BYTES, block, 0, block.length);
+          throw new AssertionError("truncated response was returned as a successful read");
+        } catch (IOException expected) {
+          check(interrupted.hasReadFailure(), "media source distinguishes a truncated read from EOF");
+        } finally {
+          dropRange.set(false);
+        }
+        interrupted.readAt(0, block, 0, block.length);
+        check(interrupted.hasReadFailure(), "reading another block does not erase the interrupted range");
+        interrupted.readAt(AudioBlockCache.BLOCK_BYTES, block, 0, block.length);
+        check(!interrupted.hasReadFailure(), "successful retry clears the interrupted range");
+        check(interrupted.readAt(content.length, block, 0, block.length) == -1
+            && !interrupted.hasReadFailure(), "real EOF stays a normal completion");
+      }
+      transferred.set(0);
       NetworkMediaSource source = new NetworkMediaSource("https://example.com/audio", disk, http);
       byte[] result = new byte[7000];
       for (long position :
